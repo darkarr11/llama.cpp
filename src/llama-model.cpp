@@ -7659,6 +7659,43 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // Expert cache: if expert tensors are on CPU and GPU has free VRAM,
+    // promote hot layers' experts to GPU for faster inference.
+    // Check if any expert tensor exists and is on CPU.
+    if (hparams.n_expert > 0 && !layers.empty() && layers[0].ffn_up_exps) {
+        if (ggml_backend_buffer_is_host(layers[0].ffn_up_exps->buffer)) {
+            // Calculate how many layers we can fit in free GPU VRAM
+            size_t expert_layer_size = 0;
+            if (layers[0].ffn_up_exps)   expert_layer_size += ggml_nbytes(layers[0].ffn_up_exps);
+            if (layers[0].ffn_gate_exps) expert_layer_size += ggml_nbytes(layers[0].ffn_gate_exps);
+            if (layers[0].ffn_down_exps) expert_layer_size += ggml_nbytes(layers[0].ffn_down_exps);
+
+            if (expert_layer_size > 0) {
+                // Check free GPU memory
+                ggml_backend_dev_t gpu_dev = nullptr;
+                for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                    auto * dev = ggml_backend_dev_get(i);
+                    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        gpu_dev = dev;
+                        break;
+                    }
+                }
+                if (gpu_dev) {
+                    size_t free_mem = 0, total_mem = 0;
+                    ggml_backend_dev_memory(gpu_dev, &free_mem, &total_mem);
+                    // Leave 1 GB headroom for compute buffers and KV cache
+                    // Leave 4 GB headroom for compute buffers, KV cache, and overhead
+                    size_t budget = (free_mem > 4096ULL * 1024 * 1024) ? free_mem - 4096ULL * 1024 * 1024 : 0;
+                    int n_layers_fit = (int)(budget / expert_layer_size);
+                    if (n_layers_fit > 0) {
+                        n_layers_fit = std::min(n_layers_fit, (int)hparams.n_layer);
+                        promote_experts_to_gpu(n_layers_fit);
+                    }
+                }
+            }
+        }
+    }
+
     return true;
 }
 
@@ -7977,6 +8014,95 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
 
 bool llama_model::has_tensor_overrides() const {
     return pimpl->has_tensor_overrides;
+}
+
+int llama_model::promote_experts_to_gpu(int n_layers_to_promote) {
+    if (n_layers_to_promote <= 0) return 0;
+
+    const int n_layer = hparams.n_layer;
+    const int n_promote = std::min(n_layers_to_promote, n_layer);
+    int promoted = 0;
+
+    // Find the GPU backend and buffer type
+    ggml_backend_dev_t gpu_dev = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        auto * dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            gpu_dev = dev;
+            break;
+        }
+    }
+    if (!gpu_dev) {
+        LLAMA_LOG_WARN("%s: no GPU device found, cannot promote experts\n", __func__);
+        return 0;
+    }
+
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+
+    LLAMA_LOG_INFO("%s: promoting expert tensors for %d layers to GPU\n", __func__, n_promote);
+
+    for (int il = 0; il < n_promote; il++) {
+        auto & layer = layers[il];
+
+        // List of expert weight tensors to promote in this layer
+        struct ggml_tensor ** expert_tensors[] = {
+            &layer.ffn_up_exps,
+            &layer.ffn_gate_exps,
+            &layer.ffn_down_exps,
+        };
+
+        for (auto ** tensor_ptr : expert_tensors) {
+            struct ggml_tensor * tensor = *tensor_ptr;
+            if (!tensor) continue;
+            if (!ggml_backend_buffer_is_host(tensor->buffer)) continue; // already on GPU
+
+            size_t nbytes = ggml_nbytes(tensor);
+            // Allocate with extra padding for CUDA alignment requirements
+            size_t alloc_size = nbytes + 512;
+
+            // Allocate GPU buffer
+            ggml_backend_buffer_t gpu_buf = ggml_backend_buft_alloc_buffer(gpu_buft, alloc_size);
+            if (!gpu_buf) {
+                LLAMA_LOG_WARN("%s: failed to allocate GPU buffer for layer %d (%.0f MB), stopping promotion\n",
+                    __func__, il, nbytes / (1024.0 * 1024.0));
+                goto done;
+            }
+
+            // Save CPU data pointer before modifying tensor
+            void * cpu_data = tensor->data;
+
+            // Assign tensor to new GPU buffer using the proper init path
+            void * gpu_base = ggml_backend_buffer_get_base(gpu_buf);
+            tensor->buffer = gpu_buf;
+            tensor->data = gpu_base;
+            // Skip init_tensor — it tries to zero-pad and can fail with CUDA errors.
+            // The tensor metadata (type, ne, nb) is already correct.
+
+            // Copy data from CPU to GPU using the backend API
+            ggml_backend_tensor_set(tensor, cpu_data, 0, nbytes);
+
+            promoted++;
+            LLAMA_LOG_DEBUG("%s: promoted %s (%.0f MB) to GPU\n",
+                __func__, tensor->name, nbytes / (1024.0 * 1024.0));
+        }
+    }
+
+done:
+    if (promoted > 0) {
+        size_t total_mb = 0;
+        for (int il = 0; il < n_promote && il < n_layer; il++) {
+            auto & layer = layers[il];
+            if (layer.ffn_up_exps && !ggml_backend_buffer_is_host(layer.ffn_up_exps->buffer))
+                total_mb += ggml_nbytes(layer.ffn_up_exps);
+            if (layer.ffn_gate_exps && !ggml_backend_buffer_is_host(layer.ffn_gate_exps->buffer))
+                total_mb += ggml_nbytes(layer.ffn_gate_exps);
+            if (layer.ffn_down_exps && !ggml_backend_buffer_is_host(layer.ffn_down_exps->buffer))
+                total_mb += ggml_nbytes(layer.ffn_down_exps);
+        }
+        LLAMA_LOG_INFO("%s: promoted %d expert tensors (%d layers), %.0f MB GPU VRAM used\n",
+            __func__, promoted, n_promote, total_mb / (1024.0 * 1024.0));
+    }
+    return promoted;
 }
 
 const ggml_tensor * llama_model::get_tensor(const char * name) const {

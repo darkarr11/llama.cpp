@@ -571,6 +571,10 @@ struct llama_model {
 
     bool has_tensor_overrides() const;
 
+    // Expert cache: promote expert weight tensors from CPU to GPU
+    // Returns number of tensors promoted
+    int promote_experts_to_gpu(int n_layers_to_promote);
+
     const struct ggml_tensor * get_tensor(const char * name) const;
 
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
