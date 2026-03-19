@@ -24,6 +24,10 @@
 #include <unordered_map>
 #include <new>
 
+#ifdef GGML_USE_CUDA
+#include <cuda_runtime.h>
+#endif
+
 #ifdef __APPLE__
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -743,10 +747,14 @@ struct ggml_backend_sched {
     // key: CPU-side tensor data pointer, value: {resident bitset, GPU buffer pointer}
     // When op_offload copies expert slices to GPU, we track them here to avoid redundant copies
     struct expert_cache_entry {
-        std::vector<bool> resident;  // which experts are valid in GPU copy
-        void * gpu_data;             // GPU buffer pointer — if changed, cache is stale
+        std::vector<bool> resident;  // which experts are valid in persistent buffer
+        void * persistent_gpu;       // dedicated CUDA memory (cudaMalloc'd)
+        size_t buffer_size;          // size of persistent_gpu allocation
+        size_t expert_stride;        // bytes per expert (tensor nb[2])
     };
     std::unordered_map<const void *, expert_cache_entry> expert_cache;
+    size_t expert_cache_vram_used;
+    size_t expert_cache_vram_budget;
     int64_t expert_cache_hits;
     int64_t expert_cache_misses;
 };
@@ -1552,52 +1560,90 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             expert_size_copy + padding_end);
                     };
 
-                    // Expert cache: track which experts are already resident in the GPU copy buffer.
-                    // Key by the CPU-side data pointer (stable across calls for weight tensors).
-                    // Also verify the GPU copy buffer hasn't been reallocated by checking input_cpy->data.
+#ifdef GGML_USE_CUDA
+                    // Option B: Dedicated persistent CUDA buffer for expert caching.
+                    // Each CPU weight tensor gets a cudaMalloc'd buffer that persists
+                    // across tokens. Cache misses copy CPU→persistent (H2D).
+                    // ALWAYS copy persistent→input_cpy (D2D, fast) before matmul.
+
                     const void * cache_key = input->data;
                     auto it = sched->expert_cache.find(cache_key);
-                    bool cache_valid = false;
-                    if (it != sched->expert_cache.end()) {
-                        auto & entry = it->second;
-                        // Cache is valid only if GPU buffer pointer hasn't changed
-                        if (entry.gpu_data == input_cpy->data && (int64_t)entry.resident.size() == n_expert) {
-                            cache_valid = true;
-                        }
-                    }
-                    if (!cache_valid) {
-                        sched->expert_cache[cache_key] = {{}, input_cpy->data};
-                        sched->expert_cache[cache_key].resident.assign(n_expert, false);
-                    }
-                    auto & cached = sched->expert_cache[cache_key].resident;
 
-                    // Build list of experts that actually need copying (not already cached)
-                    std::vector<size_t> needs_copy_ids;
-                    for (int64_t eid = 0; eid < n_expert; eid++) {
-                        if (ggml_bitset_get(used_ids.data(), eid)) {
-                            if (cached[eid]) {
+                    if (it == sched->expert_cache.end()) {
+                        // First time — allocate persistent CUDA buffer
+                        ggml_backend_sched::expert_cache_entry entry;
+                        entry.resident.assign(n_expert, false);
+                        entry.persistent_gpu = nullptr;
+                        entry.buffer_size = ggml_nbytes(input);
+                        entry.expert_stride = expert_size;
+
+                        bool within_budget = (sched->expert_cache_vram_used + entry.buffer_size
+                                              <= sched->expert_cache_vram_budget);
+                        if (within_budget) {
+                            cudaError_t err = cudaMalloc(&entry.persistent_gpu, entry.buffer_size);
+                            if (err == cudaSuccess) {
+                                sched->expert_cache_vram_used += entry.buffer_size;
+                            } else {
+                                entry.persistent_gpu = nullptr;
+                            }
+                        }
+
+                        sched->expert_cache[cache_key] = std::move(entry);
+                        it = sched->expert_cache.find(cache_key);
+                    }
+                    auto & cache_entry = it->second;
+
+                    if (cache_entry.persistent_gpu) {
+                        // Copy uncached experts: CPU → persistent GPU buffer (H2D)
+                        for (int64_t eid = 0; eid < n_expert; eid++) {
+                            if (!ggml_bitset_get(used_ids.data(), eid)) {
+                                continue;
+                            }
+                            if (cache_entry.resident[eid]) {
                                 sched->expert_cache_hits++;
                             } else {
-                                needs_copy_ids.push_back(eid);
-                                cached[eid] = true;
+                                // Cache miss: copy this expert from CPU to persistent buffer
+                                const size_t offset = eid * expert_size;
+                                const size_t copy_size = expert_size;
+                                cudaMemcpyAsync(
+                                    (char *)cache_entry.persistent_gpu + offset,
+                                    (const char *)input->data + offset,
+                                    copy_size,
+                                    cudaMemcpyHostToDevice, 0);
+                                cache_entry.resident[eid] = true;
                                 sched->expert_cache_misses++;
                             }
                         }
-                    }
 
-                    // Copy only the uncached experts (group consecutive for efficiency)
-                    if (!needs_copy_ids.empty()) {
-                        size_t idx = 0;
-                        while (idx < needs_copy_ids.size()) {
-                            int32_t first_id = (int32_t)needs_copy_ids[idx];
-                            int32_t last_id = first_id;
-                            idx++;
-                            while (idx < needs_copy_ids.size() && (int32_t)needs_copy_ids[idx] == last_id + 1) {
-                                last_id = (int32_t)needs_copy_ids[idx];
-                                idx++;
+                        // Copy ONLY selected expert slices from persistent → input_cpy (D2D)
+                        // Each expert is ~4.4 MB. With 4 selected × D2D at ~900 GB/s, this is <0.1ms
+                        for (int64_t eid = 0; eid < n_expert; eid++) {
+                            if (!ggml_bitset_get(used_ids.data(), eid)) {
+                                continue;
                             }
-                            copy_experts(first_id, last_id);
+                            const size_t offset = eid * expert_size;
+                            const size_t padding = (eid < n_expert - 1) ? std::min<size_t>(expert_size, 512) : 0;
+                            cudaMemcpyAsync(
+                                (char *)input_cpy->data + offset,
+                                (const char *)cache_entry.persistent_gpu + offset,
+                                expert_size + padding,
+                                cudaMemcpyDeviceToDevice, 0);
                         }
+                    } else
+#endif
+                    {
+                        // Fallback: no persistent buffer, use original copy logic
+                        int id = 0;
+                        while (!ggml_bitset_get(used_ids.data(), id)) { id++; }
+                        int32_t first_id = id;
+                        int32_t last_id = first_id;
+                        for (++id; id < n_expert; ++id) {
+                            if (!ggml_bitset_get(used_ids.data(), id)) continue;
+                            if (id == last_id + 1) { last_id = id; continue; }
+                            copy_experts(first_id, last_id);
+                            first_id = id; last_id = id;
+                        }
+                        copy_experts(first_id, last_id);
                     }
                 } else {
                     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
@@ -1733,6 +1779,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
     new (&sched->expert_cache) std::unordered_map<const void *, ggml_backend_sched::expert_cache_entry>();
     sched->expert_cache_hits = 0;
     sched->expert_cache_misses = 0;
+    sched->expert_cache_vram_used = 0;
+    sched->expert_cache_vram_budget = 20ULL * 1024 * 1024 * 1024; // 20 GB
 
     ggml_backend_sched_reset(sched);
 
@@ -1744,11 +1792,19 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         return;
     }
     if (sched->expert_cache_hits + sched->expert_cache_misses > 0) {
-        GGML_LOG_INFO("%s: expert cache stats: %lld hits, %lld misses (%.1f%% hit rate)\n",
+        GGML_LOG_INFO("%s: expert cache: %lld hits, %lld misses (%.1f%% hit rate), %.0f MB VRAM\n",
             __func__, (long long)sched->expert_cache_hits, (long long)sched->expert_cache_misses,
-            100.0 * sched->expert_cache_hits / (sched->expert_cache_hits + sched->expert_cache_misses));
+            100.0 * sched->expert_cache_hits / (sched->expert_cache_hits + sched->expert_cache_misses),
+            sched->expert_cache_vram_used / (1024.0 * 1024.0));
     }
-    // Explicitly destroy C++ members before free()
+    // Free persistent CUDA buffers
+#ifdef GGML_USE_CUDA
+    for (auto & kv : sched->expert_cache) {
+        if (kv.second.persistent_gpu) {
+            cudaFree(kv.second.persistent_gpu);
+        }
+    }
+#endif
     sched->expert_cache.~unordered_map();
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
