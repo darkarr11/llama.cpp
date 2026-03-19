@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <vector>
 #include <unordered_map>
+#include <new>
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -1727,6 +1728,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
+
+    // Placement new: construct C++ members in calloc'd memory
+    new (&sched->expert_cache) std::unordered_map<const void *, ggml_backend_sched::expert_cache_entry>();
     sched->expert_cache_hits = 0;
     sched->expert_cache_misses = 0;
 
@@ -1744,6 +1748,8 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             __func__, (long long)sched->expert_cache_hits, (long long)sched->expert_cache_misses,
             100.0 * sched->expert_cache_hits / (sched->expert_cache_hits + sched->expert_cache_misses));
     }
+    // Explicitly destroy C++ members before free()
+    sched->expert_cache.~unordered_map();
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
