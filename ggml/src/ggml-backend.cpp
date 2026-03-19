@@ -21,6 +21,7 @@
 #include <string.h>
 #include <algorithm>
 #include <vector>
+#include <unordered_map>
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -736,6 +737,17 @@ struct ggml_backend_sched {
     int debug_realloc;
     int debug_graph_size;
     int debug_prev_graph_size;
+
+    // MoE expert cache: tracks which experts have been copied to GPU for each weight tensor
+    // key: CPU-side tensor data pointer, value: {resident bitset, GPU buffer pointer}
+    // When op_offload copies expert slices to GPU, we track them here to avoid redundant copies
+    struct expert_cache_entry {
+        std::vector<bool> resident;  // which experts are valid in GPU copy
+        void * gpu_data;             // GPU buffer pointer — if changed, cache is stale
+    };
+    std::unordered_map<const void *, expert_cache_entry> expert_cache;
+    int64_t expert_cache_hits;
+    int64_t expert_cache_misses;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -1539,29 +1551,53 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             expert_size_copy + padding_end);
                     };
 
-                    int id = 0;
-                    while (!ggml_bitset_get(used_ids.data(), id)) {
-                        id++;
-                    }
-                    int32_t first_id = id;
-                    int32_t last_id = first_id;
-
-                    for (++id; id < n_expert; ++id) {
-                        if (!ggml_bitset_get(used_ids.data(), id)) {
-                            continue;
+                    // Expert cache: track which experts are already resident in the GPU copy buffer.
+                    // Key by the CPU-side data pointer (stable across calls for weight tensors).
+                    // Also verify the GPU copy buffer hasn't been reallocated by checking input_cpy->data.
+                    const void * cache_key = input->data;
+                    auto it = sched->expert_cache.find(cache_key);
+                    bool cache_valid = false;
+                    if (it != sched->expert_cache.end()) {
+                        auto & entry = it->second;
+                        // Cache is valid only if GPU buffer pointer hasn't changed
+                        if (entry.gpu_data == input_cpy->data && (int64_t)entry.resident.size() == n_expert) {
+                            cache_valid = true;
                         }
-
-                        if (id == last_id + 1) {
-                            last_id = id;
-                            continue;
-                        }
-
-                        copy_experts(first_id, last_id);
-
-                        first_id = id;
-                        last_id = id;
                     }
-                    copy_experts(first_id, last_id);
+                    if (!cache_valid) {
+                        sched->expert_cache[cache_key] = {{}, input_cpy->data};
+                        sched->expert_cache[cache_key].resident.assign(n_expert, false);
+                    }
+                    auto & cached = sched->expert_cache[cache_key].resident;
+
+                    // Build list of experts that actually need copying (not already cached)
+                    std::vector<size_t> needs_copy_ids;
+                    for (int64_t eid = 0; eid < n_expert; eid++) {
+                        if (ggml_bitset_get(used_ids.data(), eid)) {
+                            if (cached[eid]) {
+                                sched->expert_cache_hits++;
+                            } else {
+                                needs_copy_ids.push_back(eid);
+                                cached[eid] = true;
+                                sched->expert_cache_misses++;
+                            }
+                        }
+                    }
+
+                    // Copy only the uncached experts (group consecutive for efficiency)
+                    if (!needs_copy_ids.empty()) {
+                        size_t idx = 0;
+                        while (idx < needs_copy_ids.size()) {
+                            int32_t first_id = (int32_t)needs_copy_ids[idx];
+                            int32_t last_id = first_id;
+                            idx++;
+                            while (idx < needs_copy_ids.size() && (int32_t)needs_copy_ids[idx] == last_id + 1) {
+                                last_id = (int32_t)needs_copy_ids[idx];
+                                idx++;
+                            }
+                            copy_experts(first_id, last_id);
+                        }
+                    }
                 } else {
                     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
                     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
@@ -1691,6 +1727,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
+    sched->expert_cache_hits = 0;
+    sched->expert_cache_misses = 0;
 
     ggml_backend_sched_reset(sched);
 
@@ -1700,6 +1738,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
+    }
+    if (sched->expert_cache_hits + sched->expert_cache_misses > 0) {
+        GGML_LOG_INFO("%s: expert cache stats: %lld hits, %lld misses (%.1f%% hit rate)\n",
+            __func__, (long long)sched->expert_cache_hits, (long long)sched->expert_cache_misses,
+            100.0 * sched->expert_cache_hits / (sched->expert_cache_hits + sched->expert_cache_misses));
     }
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
