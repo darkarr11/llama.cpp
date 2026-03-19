@@ -7659,42 +7659,6 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // Expert cache: if expert tensors are on CPU and GPU has free VRAM,
-    // promote hot layers' experts to GPU for faster inference.
-    // Check if any expert tensor exists and is on CPU.
-    if (hparams.n_expert > 0 && !layers.empty() && layers[0].ffn_up_exps) {
-        if (ggml_backend_buffer_is_host(layers[0].ffn_up_exps->buffer)) {
-            // Calculate how many layers we can fit in free GPU VRAM
-            size_t expert_layer_size = 0;
-            if (layers[0].ffn_up_exps)   expert_layer_size += ggml_nbytes(layers[0].ffn_up_exps);
-            if (layers[0].ffn_gate_exps) expert_layer_size += ggml_nbytes(layers[0].ffn_gate_exps);
-            if (layers[0].ffn_down_exps) expert_layer_size += ggml_nbytes(layers[0].ffn_down_exps);
-
-            if (expert_layer_size > 0) {
-                // Check free GPU memory
-                ggml_backend_dev_t gpu_dev = nullptr;
-                for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-                    auto * dev = ggml_backend_dev_get(i);
-                    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                        gpu_dev = dev;
-                        break;
-                    }
-                }
-                if (gpu_dev) {
-                    size_t free_mem = 0, total_mem = 0;
-                    ggml_backend_dev_memory(gpu_dev, &free_mem, &total_mem);
-                    // Leave 1 GB headroom for compute buffers and KV cache
-                    // Leave 4 GB headroom for compute buffers, KV cache, and overhead
-                    size_t budget = (free_mem > 4096ULL * 1024 * 1024) ? free_mem - 4096ULL * 1024 * 1024 : 0;
-                    int n_layers_fit = (int)(budget / expert_layer_size);
-                    if (n_layers_fit > 0) {
-                        n_layers_fit = std::min(n_layers_fit, (int)hparams.n_layer);
-                        promote_experts_to_gpu(n_layers_fit);
-                    }
-                }
-            }
-        }
-    }
 
     return true;
 }

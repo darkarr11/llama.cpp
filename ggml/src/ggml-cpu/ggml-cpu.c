@@ -5,6 +5,26 @@
 #include "ggml-backend.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
+
+// Expert usage logger — zero overhead when disabled
+static FILE * g_expert_log_file = NULL;
+static int g_expert_log_initialized = 0;
+static int64_t g_expert_log_token = 0;
+static int g_expert_log_last_layer = -1;
+
+static void expert_log_init(void) {
+    if (g_expert_log_initialized) return;
+    g_expert_log_initialized = 1;
+    const char * path = getenv("LLAMA_EXPERT_LOG");
+    if (!path) return;
+    g_expert_log_file = fopen(path, "a");
+    if (!g_expert_log_file) return;
+    fseek(g_expert_log_file, 0, SEEK_END);
+    if (ftell(g_expert_log_file) == 0) {
+        fprintf(g_expert_log_file, "token,layer,expert_0,expert_1,expert_2,expert_3\n");
+    }
+}
+
 #include "ggml-impl.h"
 #include "quants.h"
 #include "ggml-threading.h"
@@ -1609,7 +1629,43 @@ static void ggml_compute_forward_mul_mat_id(
                 matrix_row_counts[i02] += 1;
             }
         }
-    }
+    
+        // Expert usage logging — zero overhead read from CPU memory
+        // Only log from the FIRST mul_mat_id per layer (avoid 3x duplication from up/gate/down)
+        if (g_expert_log_file == NULL && !g_expert_log_initialized) {
+            expert_log_init();
+        }
+        if (g_expert_log_file && ne12 == 1) { // ne12 = n_tokens, only log for single token
+            // Extract layer from the source tensor name (src0 = expert weights)
+            // The expert weight tensor name is like "blk.5.ffn_down_exps.weight"
+            int layer = -1;
+            const char * src_name = src0->name;
+            if (src_name) {
+                const char * blk = strstr(src_name, "blk.");
+                if (blk) layer = atoi(blk + 4);
+            }
+
+            // Only log from ffn_up (first of the three per layer) to avoid duplicates
+            int is_up = (src_name && strstr(src_name, "ffn_up") != NULL) ? 1 : 0;
+            if (is_up && layer >= 0) {
+                // Read expert IDs directly from CPU memory
+                fprintf(g_expert_log_file, "%lld,%d", (long long)g_expert_log_token, layer);
+                for (int i0 = 0; i0 < n_ids && i0 < 4; i0++) {
+                    const int32_t id = *(const int32_t *)((const char *)ids->data + i0*ids->nb[0]);
+                    fprintf(g_expert_log_file, ",%d", id);
+                }
+                fprintf(g_expert_log_file, "\n");
+
+                // Track token boundaries
+                if (layer <= g_expert_log_last_layer) {
+                    g_expert_log_token++;
+                    if (g_expert_log_token % 100 == 0) fflush(g_expert_log_file);
+                }
+                g_expert_log_last_layer = layer;
+            }
+        }
+
+}
 
     // reset current_chunk
     for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
